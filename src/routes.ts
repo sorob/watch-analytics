@@ -1,9 +1,22 @@
+/**
+ * API route definitions and request validation.
+ *
+ * Three endpoints:
+ *   POST /api/player/event          — ingest a watch event from the player SDK
+ *   GET  /api/events/:eventId/active-sessions — concurrent viewer count for an event
+ *   GET  /api/sessions/:sessionId   — full session details (state, duration, events)
+ *
+ * Validation is done at this boundary layer so the store can trust its inputs.
+ * We intentionally avoid a validation library (zod/joi) to keep dependencies minimal
+ * for this v1 prototype — the manual checks are straightforward enough.
+ */
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { EventType } from "./models/WatchEvent";
 import type { WatchEvent } from "./models/WatchEvent";
 import { saveEvent, getActiveSessionCount, getSessionDetails } from "./store";
 
+// Every field the player SDK is expected to send on each event
 const REQUIRED_FIELDS: (keyof WatchEvent)[] = [
   "sessionId",
   "userId",
@@ -14,12 +27,18 @@ const REQUIRED_FIELDS: (keyof WatchEvent)[] = [
   "payload",
 ];
 
+// Pre-compute valid event types from the enum so we don't rebuild on every request
 const VALID_EVENT_TYPES = Object.values(EventType) as string[];
 
 /**
- * Validates required fields, eventType enum, and payload shape. Returns error message or null if valid.
- * @param body 
- * @returns 
+ * Validate an incoming watch event body.
+ *
+ * Checks three layers:
+ *   1. All required top-level fields are present
+ *   2. eventType is a known enum value
+ *   3. payload is an object with eventId (string), position (number), quality (string)
+ *
+ * @returns Error message string if invalid, null if valid
  */
 function validateWatchEvent(body: unknown): string | null {
   if (!body || typeof body !== "object") {
@@ -52,7 +71,16 @@ function validateWatchEvent(body: unknown): string | null {
 
 const router = Router();
 
-// Ingest a watch event and store it by eventId
+/**
+ * POST /api/player/event
+ *
+ * Accepts a single watch event from the player SDK. Events are validated
+ * then stored in-memory, grouped by the content eventId (the sporting event
+ * being watched). Materialized session state is updated synchronously —
+ * this means the event is immediately reflected in query endpoints.
+ *
+ * Returns 201 on success, 400 on validation failure.
+ */
 router.post("/player/event", (req: Request, res: Response) => {
   const error = validateWatchEvent(req.body);
   if (error) {
@@ -65,14 +93,35 @@ router.post("/player/event", (req: Request, res: Response) => {
   res.status(201).json({ message: "Event received", eventId: event.eventId });
 });
 
-// Returns count of currently active sessions for an event
+/**
+ * GET /api/events/:eventId/active-sessions
+ *
+ * Returns the count of currently active watch sessions for a given sporting event.
+ * This is the primary endpoint Product uses for the "concurrent viewers" dashboard.
+ *
+ * A session is considered active if:
+ *   - No "end" event has been received
+ *   - No terminal "buffer_end" has been received
+ *   - Last heartbeat is within the 45-second timeout window
+ *
+ * Returns 0 (not 404) for unknown eventIds — the event may simply have no viewers yet.
+ */
 router.get("/events/:eventId/active-sessions", (req: Request<{ eventId: string }>, res: Response) => {
   const { eventId } = req.params;
   const count = getActiveSessionCount(eventId);
   res.json({ eventId, activeSessionCount: count });
 });
 
-// Returns session details (state, duration, events)
+/**
+ * GET /api/sessions/:sessionId
+ *
+ * Returns detailed information about a specific watch session including:
+ *   - Current state (active / paused / inactive)
+ *   - Total duration and active watch time (excludes pause periods)
+ *   - Count and full list of events received
+ *
+ * Returns 404 if the sessionId has never been seen.
+ */
 router.get("/sessions/:sessionId", (req: Request<{ sessionId: string }>, res: Response) => {
   const { sessionId } = req.params;
   const details = getSessionDetails(sessionId);

@@ -1,19 +1,62 @@
+/**
+ * In-memory event store and session state engine.
+ *
+ * This is the core of the service. It stores raw events and maintains a
+ * "materialized" session state that is updated incrementally on each event.
+ * Think of updateSessionState() as an event reducer — it takes the current
+ * state and an event, and produces the next state.
+ *
+ * Why materialized state?
+ *   Without it, every query (active count, session details) would need to
+ *   replay the full event history to derive the current state — O(n) per query.
+ *   With materialized state, queries are O(1) per session.
+ *
+ * Data structures:
+ *   eventStore         — Map<eventId, WatchEvent[]>  raw events grouped by content
+ *   sessionStateStore  — Map<sessionId, SessionState> precomputed session metadata
+ *   eventSessionIndex  — Map<eventId, Set<sessionId>> reverse index for fast lookups
+ */
 import { SessionDetails } from "./models/SessionDetails";
 import { SessionState } from "./models/SessionState";
 import { EventType } from "./models/WatchEvent";
 import type { WatchEvent } from "./models/WatchEvent";
 
-// Session is stale if last heartbeat exceeds this threshold
+/**
+ * Heartbeat timeout threshold.
+ *
+ * The player SDK sends heartbeats every ~30 seconds. We allow a 50% grace
+ * period (45s) to account for network jitter before declaring a session stale.
+ * This directly affects the "real-time" accuracy Product cares about —
+ * at worst, a dropped viewer is reflected 15 seconds late.
+ */
 const HEARTBEAT_TIMEOUT_MS = 45_000;
 
-// In-memory store: eventId -> list of watch events (across all sessions)
-// sessionStateStore: sessionId -> precomputed metadata updated on each event
+// Primary store: all raw events grouped by the content eventId (the sporting event).
+// This grouping supports the "events for this broadcast" access pattern.
 const eventStore = new Map<string, WatchEvent[]>();
+
+// Materialized session metadata — updated on every incoming event.
+// Holds the derived state (active/paused/inactive), timing info, and counters.
 const sessionStateStore = new Map<string, SessionState>();
 
+// Reverse index: maps a content eventId to the set of sessionIds watching it.
+// Without this, getActiveSessionCount() would scan ALL sessions across ALL events.
+const eventSessionIndex = new Map<string, Set<string>>();
+
 /**
- * Update materialized session state based on the incoming event.
- * Called on every saveEvent — keeps queries O(1).
+ * Update the materialized session state based on an incoming event.
+ *
+ * This is the event reducer. Each event type modifies specific fields:
+ *   - start:       records the session start time
+ *   - heartbeat:   updates the last-seen heartbeat timestamp
+ *   - pause:       marks the moment the user paused (for duration tracking)
+ *   - resume:      calculates the pause duration and clears the pause marker
+ *   - buffer_end:  flags the session as having completed a buffer cycle
+ *   - end:         closes any open pause and marks the session as ended
+ *   - seek, quality_change, buffer_start: no state mutation needed
+ *
+ * Guard clauses (e.g., pausedSince === null check) prevent duplicate events
+ * from corrupting the accumulated pause duration.
  */
 function updateSessionState(event: WatchEvent): void {
   const ts = new Date(event.eventTimestamp).getTime();
@@ -34,6 +77,11 @@ function updateSessionState(event: WatchEvent): void {
       eventsReceived: 0,
     };
     sessionStateStore.set(event.sessionId, state);
+
+    // Register this session in the reverse index for its content event
+    const sessions = eventSessionIndex.get(event.eventId) ?? new Set();
+    sessions.add(event.sessionId);
+    eventSessionIndex.set(event.eventId, sessions);
   }
 
   state.lastEventTime = ts;
@@ -43,25 +91,34 @@ function updateSessionState(event: WatchEvent): void {
     case EventType.START:
       state.startTime = ts;
       break;
+
     case EventType.HEARTBEAT:
       state.lastHeartbeat = ts;
       break;
+
     case EventType.PAUSE:
+      // Only record if not already paused — prevents double-pause from inflating duration
       if (state.pausedSince === null) {
         state.pausedSince = ts;
       }
       break;
+
     case EventType.RESUME:
+      // Only accumulate if there's an open pause to close
       if (state.pausedSince !== null) {
         state.totalPausedMs += ts - state.pausedSince;
         state.pausedSince = null;
       }
       break;
+
     case EventType.BUFFER_END:
+      // Signals the buffer completed. Combined with an expired heartbeat,
+      // this indicates the user likely left during buffering.
       state.hasBufferEnd = true;
       break;
+
     case EventType.END:
-      // Close any open pause period
+      // Session is over. Close any open pause so the total paused time is accurate.
       if (state.pausedSince !== null) {
         state.totalPausedMs += ts - state.pausedSince;
         state.pausedSince = null;
@@ -72,8 +129,11 @@ function updateSessionState(event: WatchEvent): void {
 }
 
 /**
- * Append an event to the store, grouped by eventId, and update materialized session state
- * @param event
+ * Ingest a watch event.
+ *
+ * Stores the raw event (grouped by content eventId) and updates the
+ * materialized session state. Both writes are synchronous and in-memory,
+ * so the event is immediately queryable — no async lag.
  */
 export function saveEvent(event: WatchEvent): void {
   const existing = eventStore.get(event.eventId) ?? [];
@@ -82,35 +142,33 @@ export function saveEvent(event: WatchEvent): void {
   updateSessionState(event);
 }
 
-// Clear the store (used for testing)
+/** Reset all stores. Only used in tests for isolation between test cases. */
 export function clearStore(): void {
   eventStore.clear();
   sessionStateStore.clear();
+  eventSessionIndex.clear();
 }
 
-/**
- * Get all events for a given eventId
- * @param eventId
- * @returns
- */
+/** Retrieve all raw events for a given content eventId. */
 export function getEvents(eventId: string): WatchEvent[] {
   return eventStore.get(eventId) ?? [];
 }
 
-/**
- * Get the full event store
- * @returns
- */
+/** Expose the full event store (used by aggregate analytics). */
 export function getAllEvents(): Map<string, WatchEvent[]> {
   return eventStore;
 }
 
 /**
- * Active watch time (ms) for a session: total duration minus pause periods (buffer time counts as active).
- * Uses materialized state for O(1) lookup.
- * @param eventId
- * @param sessionId
- * @returns
+ * Calculate active watch time (ms) for a single session.
+ *
+ * Formula: (lastEventTime - startTime) - totalPausedTime
+ *
+ * Buffer time (buffer_start → buffer_end) is intentionally included because
+ * the user is still engaged and waiting for content to load.
+ *
+ * If the session is currently paused, the unclosed pause duration is added
+ * to the total so the active time doesn't over-count.
  */
 export function getSessionActiveWatchTime(eventId: string, sessionId: string): number {
   const state = sessionStateStore.get(sessionId);
@@ -119,8 +177,8 @@ export function getSessionActiveWatchTime(eventId: string, sessionId: string): n
   const endTime = state.lastEventTime;
   const totalTime = endTime - state.startTime;
 
-  // If still paused, add unclosed pause duration
   let pausedMs = state.totalPausedMs;
+  // If currently paused, include the unclosed pause duration up to the last known event
   if (state.pausedSince !== null) {
     pausedMs += endTime - state.pausedSince;
   }
@@ -129,36 +187,46 @@ export function getSessionActiveWatchTime(eventId: string, sessionId: string): n
 }
 
 /**
- * Sum of active watch time across all sessions for an event
- * @param eventId
- * @returns
+ * Sum active watch time across all sessions for a content event.
+ * Uses the eventSessionIndex to avoid scanning unrelated sessions.
  */
 export function getTotalActiveWatchTime(eventId: string): number {
+  const sessionIds = eventSessionIndex.get(eventId);
+  if (!sessionIds) return 0;
+
   let total = 0;
-  for (const state of sessionStateStore.values()) {
-    if (state.eventId === eventId) {
-      total += getSessionActiveWatchTime(eventId, state.sessionId);
-    }
+  for (const sessionId of sessionIds) {
+    total += getSessionActiveWatchTime(eventId, sessionId);
   }
   return total;
 }
 
 /**
- * Count sessions that are active: no end event, no buffer_end, and heartbeat within timeout.
- * Uses materialized state for O(1) per-session check.
- * @param eventId
- * @returns
+ * Count currently active sessions for a content event.
+ *
+ * A session is active when ALL of these are true:
+ *   1. No "end" event received (viewer hasn't explicitly stopped)
+ *   2. No terminal "buffer_end" (viewer didn't drop off during buffering)
+ *   3. Last heartbeat is within 45 seconds of now (viewer is still alive)
+ *
+ * Note: sessions with no heartbeat yet (only a "start") are counted as active —
+ * the first heartbeat arrives ~30s after start, so we don't want a 30s blind spot.
  */
 export function getActiveSessionCount(eventId: string): number {
+  const sessionIds = eventSessionIndex.get(eventId);
+  if (!sessionIds) return 0;
+
   const now = Date.now();
   let count = 0;
 
-  for (const state of sessionStateStore.values()) {
-    if (state.eventId !== eventId) continue;
+  for (const sessionId of sessionIds) {
+    const state = sessionStateStore.get(sessionId);
+    if (!state) continue;
     if (state.hasEnd) continue;
     if (state.hasBufferEnd) continue;
+    // Only check heartbeat if we've received at least one — new sessions
+    // that just sent "start" haven't had a chance to heartbeat yet
     if (state.lastHeartbeat && now - state.lastHeartbeat > HEARTBEAT_TIMEOUT_MS) continue;
-
     count++;
   }
 
@@ -166,7 +234,16 @@ export function getActiveSessionCount(eventId: string): number {
 }
 
 /**
- * Derive session state from materialized state: inactive, paused, or active
+ * Derive the human-readable session state from materialized data.
+ *
+ * State machine:
+ *   - "inactive": session ended explicitly, OR heartbeat expired while paused/buffered
+ *   - "paused":   user paused and heartbeat is still fresh
+ *   - "active":   user is watching and heartbeat is fresh (or hasn't arrived yet)
+ *
+ * The heartbeat expiration check uses Date.now(), which means this function
+ * is time-dependent — the same session can transition from "paused" to "inactive"
+ * without any new events, just by the passage of time.
  */
 function getCurrentState(state: SessionState): "active" | "paused" | "inactive" {
   if (state.hasEnd) return "inactive";
@@ -175,20 +252,25 @@ function getCurrentState(state: SessionState): "active" | "paused" | "inactive" 
     ? Date.now() - state.lastHeartbeat > HEARTBEAT_TIMEOUT_MS
     : false;
 
+  // buffer_end + expired heartbeat = user dropped off during buffering
   if (state.hasBufferEnd && heartbeatExpired) return "inactive";
 
   const isPaused = state.pausedSince !== null;
 
+  // paused + expired heartbeat = user left while paused
   if (isPaused && heartbeatExpired) return "inactive";
 
   return isPaused ? "paused" : "active";
 }
 
 /**
- * Lookup session by sessionId; returns state, duration, active time, and events.
- * State and metrics come from materialized state (O(1)), events are fetched from the event store.
- * @param sessionId
- * @returns
+ * Build the full session details response for a given sessionId.
+ *
+ * Combines materialized state (O(1) lookup) with the raw event list
+ * (filtered and sorted by timestamp). The raw events are included so
+ * the caller can see the full timeline of what happened in the session.
+ *
+ * Returns null if the sessionId has never been seen.
  */
 export function getSessionDetails(sessionId: string): SessionDetails | null {
   const state = sessionStateStore.get(sessionId);
@@ -197,6 +279,8 @@ export function getSessionDetails(sessionId: string): SessionDetails | null {
   const events = eventStore.get(state.eventId);
   if (!events) return null;
 
+  // Filter to just this session's events (the eventStore groups by content eventId,
+  // which may contain events from many sessions) and sort chronologically
   const sessionEvents = events
     .filter((e) => e.sessionId === sessionId)
     .sort((a, b) => new Date(a.eventTimestamp).getTime() - new Date(b.eventTimestamp).getTime());
