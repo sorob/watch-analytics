@@ -1,10 +1,25 @@
+/**
+ * API endpoint tests.
+ *
+ * Tests the HTTP layer (routes + validation) using Supertest against the
+ * Express app. The store is cleared between tests for isolation.
+ *
+ * Coverage strategy:
+ *   - POST /api/player/event: validation (reject bad data before it corrupts the store)
+ *   - GET /api/sessions/:sessionId: state derivation via the API
+ *   - GET /api/events/:eventId/active-sessions: concurrent viewer count accuracy
+ *   - GET /health: liveness check
+ */
 import request from "supertest";
 import app from "../src/app";
 import { clearStore } from "../src/store";
 
 beforeEach(() => {
   clearStore();
+  jest.restoreAllMocks();
 });
+
+// ─── Shared Fixtures ────────────────────────────────────────────────────────
 
 const validEvent = {
   sessionId: "sess-001",
@@ -19,6 +34,19 @@ const validEvent = {
     quality: "1080p",
   },
 };
+
+// ─── Health Check ───────────────────────────────────────────────────────────
+
+describe("GET /health", () => {
+  it("should return status ok with uptime", async () => {
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("ok");
+    expect(typeof res.body.uptime).toBe("number");
+  });
+});
+
+// ─── Event Ingestion Validation ─────────────────────────────────────────────
 
 describe("POST /api/player/event", () => {
   it("should accept a valid event and return 201", async () => {
@@ -64,7 +92,23 @@ describe("POST /api/player/event", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/payload must be an object/);
   });
+
+  it("should accept all valid event types", async () => {
+    const eventTypes = [
+      "start", "heartbeat", "pause", "resume", "seek",
+      "quality_change", "buffer_start", "buffer_end", "end",
+    ];
+
+    for (const eventType of eventTypes) {
+      const res = await request(app)
+        .post("/api/player/event")
+        .send({ ...validEvent, eventType });
+      expect(res.status).toBe(201);
+    }
+  });
 });
+
+// ─── Session Details ────────────────────────────────────────────────────────
 
 describe("GET /api/sessions/:sessionId", () => {
   it("should return 404 for unknown session", async () => {
@@ -128,5 +172,95 @@ describe("GET /api/sessions/:sessionId", () => {
     const res = await request(app).get("/api/sessions/sess-001");
     expect(res.status).toBe(200);
     expect(res.body.currentState).toBe("inactive");
+  });
+
+  it("should include activeWatchTimeMs in the response", async () => {
+    await request(app).post("/api/player/event").send(validEvent);
+    await request(app)
+      .post("/api/player/event")
+      .send({
+        ...validEvent,
+        eventType: "end",
+        eventTimestamp: "2026-02-10T19:35:15.000Z",
+        receivedAt: "2026-02-10T19:35:15.300Z",
+        payload: { ...validEvent.payload, position: 180 },
+      });
+
+    const res = await request(app).get("/api/sessions/sess-001");
+    expect(res.status).toBe(200);
+    // 3 minutes = 180,000ms of uninterrupted watching
+    expect(res.body.activeWatchTimeMs).toBe(180000);
+  });
+});
+
+// ─── Active Session Count ───────────────────────────────────────────────────
+
+describe("GET /api/events/:eventId/active-sessions", () => {
+  it("should return 0 for an event with no viewers", async () => {
+    const res = await request(app).get("/api/events/nonexistent-event/active-sessions");
+    expect(res.status).toBe(200);
+    expect(res.body.eventId).toBe("nonexistent-event");
+    expect(res.body.activeSessionCount).toBe(0);
+  });
+
+  it("should count a freshly started session as active", async () => {
+    // Pin Date.now() close to the event timestamp so heartbeat hasn't expired
+    jest.spyOn(Date, "now").mockReturnValue(new Date("2026-02-10T19:32:16.000Z").getTime());
+
+    await request(app).post("/api/player/event").send(validEvent);
+
+    const res = await request(app).get("/api/events/event-001/active-sessions");
+    expect(res.body.activeSessionCount).toBe(1);
+  });
+
+  it("should not count an ended session", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(new Date("2026-02-10T19:35:20.000Z").getTime());
+
+    await request(app).post("/api/player/event").send(validEvent);
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      eventType: "end",
+      eventTimestamp: "2026-02-10T19:35:15.000Z",
+      receivedAt: "2026-02-10T19:35:15.300Z",
+      payload: { ...validEvent.payload, position: 180 },
+    });
+
+    const res = await request(app).get("/api/events/event-001/active-sessions");
+    expect(res.body.activeSessionCount).toBe(0);
+  });
+
+  it("should correctly count multiple concurrent sessions for the same event", async () => {
+    // Two viewers watching the same content, one ends
+    jest.spyOn(Date, "now").mockReturnValue(new Date("2026-02-10T19:33:00.000Z").getTime());
+
+    // Viewer 1: starts and heartbeats — active
+    await request(app).post("/api/player/event").send(validEvent);
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      eventType: "heartbeat",
+      eventTimestamp: "2026-02-10T19:32:45.000Z",
+      receivedAt: "2026-02-10T19:32:45.300Z",
+      payload: { ...validEvent.payload, position: 30 },
+    });
+
+    // Viewer 2: starts, heartbeats, then ends — inactive
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      sessionId: "sess-002",
+      userId: "user-200",
+    });
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      sessionId: "sess-002",
+      userId: "user-200",
+      eventType: "end",
+      eventTimestamp: "2026-02-10T19:32:30.000Z",
+      receivedAt: "2026-02-10T19:32:30.300Z",
+      payload: { ...validEvent.payload, position: 15 },
+    });
+
+    const res = await request(app).get("/api/events/event-001/active-sessions");
+    // Only viewer 1 should be active
+    expect(res.body.activeSessionCount).toBe(1);
   });
 });

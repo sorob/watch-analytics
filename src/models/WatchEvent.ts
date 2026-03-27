@@ -42,10 +42,12 @@ export enum EventType {
 /**
  * A single watch event as received from the player SDK.
  *
- * Note: eventId at the top level is the unique event identifier (like a UUID),
- * while payload.eventId identifies the content/sporting event being watched.
- * This naming collision comes from the SDK spec — in a real system we'd likely
- * rename one of them (e.g., top-level → "watchEventId").
+ * Important naming note: the top-level `eventId` identifies the content/sporting
+ * event being watched (e.g., "event-2026-wrestling-finals"). It is the same as
+ * `payload.eventId`. The store groups events by this field.
+ *
+ * In a production system, we'd likely add a separate unique `watchEventId` field
+ * for deduplication, and reserve `eventId` for the content being watched.
  */
 export interface WatchEvent {
   /** Unique identifier for the viewer's watch session */
@@ -54,7 +56,7 @@ export interface WatchEvent {
   userId: string;
   /** What happened (start, heartbeat, pause, etc.) */
   eventType: EventType;
-  /** Unique identifier for this specific event (for deduplication) */
+  /** The content/sporting event being watched — used as the grouping key in the store */
   eventId: string;
   /** When the event occurred on the client (ISO 8601) */
   eventTimestamp: string;
