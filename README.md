@@ -1,234 +1,219 @@
 # Watch Session Tracker
 
-A real-time watch session tracking API built with TypeScript and Express. Ingests player events (play, pause, buffer, heartbeat, etc.) and provides session analytics like active watch time, session state, and concurrent viewer counts.
+A real-time watch session tracking service built for the FloSports backend engineering take-home. Ingests player SDK events via REST API, tracks active watch sessions, and exposes query endpoints for concurrent viewer counts and session analytics.
+
+## Quick Start
+
+```bash
+# Prerequisites: Node.js >= 20 (nvm use if .nvmrc is present)
+nvm use            # optional — sets Node 22
+
+# Install dependencies
+npm install --legacy-peer-deps
+
+# Start the development server (port 3000)
+npm run dev
+
+# Run tests (40 tests)
+npm test
+
+# Build and run production
+npm start
+```
+
+## API Endpoints
+
+### `POST /api/player/event` — Ingest a watch event
+
+Accepts a single event from the player SDK, validates it, and stores it in memory. The materialized session state is updated synchronously, so the event is immediately reflected in query endpoints.
+
+```bash
+curl -X POST http://localhost:3000/api/player/event \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "abc-123",
+    "userId": "user-456",
+    "eventType": "heartbeat",
+    "eventId": "event-2026-wrestling-finals",
+    "eventTimestamp": "2026-02-10T19:32:15.123Z",
+    "receivedAt": "2026-02-10T19:32:15.450Z",
+    "payload": {
+      "eventId": "event-2026-wrestling-finals",
+      "position": 1832.5,
+      "quality": "1080p"
+    }
+  }'
+```
+
+**Supported event types:** `start`, `heartbeat`, `pause`, `resume`, `seek`, `quality_change`, `buffer_start`, `buffer_end`, `end`
+
+**Responses:** `201` on success, `400` on validation error
+
+### `GET /api/events/:eventId/active-sessions` — Concurrent viewer count
+
+Returns the number of currently active sessions for a sporting event. This is the primary endpoint for the Product team's "concurrent viewers" dashboard.
+
+```bash
+curl http://localhost:3000/api/events/event-2026-wrestling-finals/active-sessions
+# → { "eventId": "event-2026-wrestling-finals", "activeSessionCount": 3 }
+```
+
+A session is **active** if: no `end` event, no terminal `buffer_end`, and last heartbeat within 45 seconds.
+
+### `GET /api/sessions/:sessionId` — Session details
+
+Returns full details for a specific watch session including current state, duration, active watch time, and all events received.
+
+```bash
+curl http://localhost:3000/api/sessions/abc-123
+# → { "sessionId": "abc-123", "currentState": "active", "durationMs": 180000, ... }
+```
+
+**Session states:** `active` (watching), `paused` (user paused), `inactive` (ended or timed out)
+
+### `GET /health` — Health check
+
+Returns service status and uptime. Used by load balancers and uptime monitors.
+
+```bash
+curl http://localhost:3000/health
+# → { "status": "ok", "uptime": 42.5 }
+```
 
 ## Project Structure
 
 ```
 src/
-  index.ts                 # Server entry point (port 3000)
-  app.ts                   # Express app setup and middleware
-  routes.ts                # API endpoints with request validation
-  store.ts                 # In-memory event store and analytics functions
+  index.ts              # Server entry point — only starts listening
+  app.ts                # Express app setup, middleware, error handling
+  routes.ts             # API endpoints with request validation
+  store.ts              # In-memory event store + materialized session state engine
   models/
-    WatchEvent.ts          # WatchEvent interface and EventType enum
-    SessionDetails.ts      # SessionDetails interface
+    WatchEvent.ts       # WatchEvent interface, EventType enum
+    SessionDetails.ts   # Session details response shape
+    SessionState.ts     # Materialized session state interface
 tests/
-  routes.test.ts           # Unit tests for API endpoints
+  routes.test.ts        # API endpoint tests (18 tests)
+  store.test.ts         # Store and business logic tests (22 tests)
 scripts/
-  load_mock_data.py        # Python script to load mock data and test the API
+  load_mock_data.py     # Python script for manual integration testing
 ```
 
-## Getting Started
+## Architecture: Materialized Session State
 
-### Install dependencies
+The core design decision is the **materialized state pattern**. Instead of replaying event history on every query, each incoming event incrementally updates a pre-computed `SessionState` object — like an event reducer in a state machine.
 
-```bash
-npm install
-```
+This gives us **O(1) per-session queries** for:
+- Is this session active?
+- What state is the session in?
+- How long has the user been watching?
+- How many people are watching this event?
 
-### Run the development server
+The three data structures:
+- `eventStore` — `Map<eventId, WatchEvent[]>`: raw events grouped by content
+- `sessionStateStore` — `Map<sessionId, SessionState>`: precomputed session metadata
+- `eventSessionIndex` — `Map<eventId, Set<sessionId>>`: reverse index so active-session-count doesn't scan all sessions
 
-```bash
-npm run dev
-```
+This approach means writes are slightly more expensive (update state on every event) but reads are fast, which matches the access pattern: events arrive at high volume, but the dashboard polls infrequently.
 
-The server starts on `http://localhost:3000`.
+## Testing Strategy
 
-### Build and run production
+40 tests across two files, organized by what they protect:
 
-```bash
-npm start
-```
+**Route tests (18):** HTTP-layer validation. "Does the API reject bad data and return the right status codes?" This is the first line of defense against corrupted state.
 
-This compiles TypeScript and starts the server in one step.
+**Store tests (22):** Business logic correctness. "Does the state machine transition correctly? Is the active count accurate? Is watch time calculated right?" These test the core value of the service.
 
-### Run tests
+Tests use `jest.spyOn(Date, "now")` to pin time for heartbeat-timeout-dependent assertions, avoiding flaky tests that depend on wall clock timing.
 
-```bash
-npm test
-```
+### What I chose to test and why
 
-## API Endpoints
+- **Session state transitions** — this IS the business logic. If start→pause→resume→end doesn't work correctly, nothing works.
+- **Active session count** — the primary product use case. Tested with concurrent sessions, ended sessions, and expired heartbeats.
+- **Active watch time** — tested with pauses, multiple pause/resume cycles, buffer periods, and unclosed pauses. Buffer time is deliberately counted as active (user is still engaged).
+- **Edge cases** — duplicate pause events (shouldn't double-count), orphan resumes (shouldn't crash or produce negative time), nonexistent sessions (should return null/0, not throw).
+- **Input validation** — all 9 event types accepted, malformed bodies rejected with descriptive errors.
 
-### POST /api/player/event
+### What I didn't test
 
-Ingest a watch event. Validates the request body and stores it in memory grouped by `eventId`.
+- Express middleware wiring (integration test territory, not unit)
+- Exact error message wording (too brittle — testing shape, not prose)
+- Performance under load (would need a different tool — k6, autocannon)
 
-**Request body:**
+## Assumptions
 
-```json
-{
-  "sessionId": "abc-123",
-  "userId": "user-456",
-  "eventType": "heartbeat",
-  "eventId": "evt-789",
-  "eventTimestamp": "2026-02-10T19:32:15.123Z",
-  "receivedAt": "2026-02-10T19:32:15.450Z",
-  "payload": {
-    "eventId": "event-2026-wrestling-finals",
-    "position": 1832.5,
-    "quality": "1080p"
-  }
-}
-```
+Since the PRD was intentionally broad, I made these assumptions:
 
-**Supported event types:** `start`, `heartbeat`, `pause`, `resume`, `seek`, `quality_change`, `buffer_start`, `buffer_end`, `end`
+1. **The top-level `eventId` IS the content event identifier.** The PRD example shows `"eventId": "evt-789"` (looks like a UUID) with `payload.eventId: "event-2026-wrestling-finals"` (looks like a content ID). But the service needs to group events by content, and the existing mock data sends the same value for both. I used the top-level `eventId` as the content grouping key. In production, I'd add a separate `watchEventId` for per-event deduplication.
 
-**Responses:**
-- `201` - Event received successfully
-- `400` - Validation error (missing fields, invalid eventType, malformed payload)
+2. **45-second heartbeat timeout.** Heartbeats fire every 30s. A 50% grace period (45s) accounts for network jitter. This means a dropped viewer is reflected within 15 seconds — at the upper bound of Product's "10-15 seconds" ask but acceptable for v1.
 
-### GET /api/events/:eventId/active-sessions
+3. **`buffer_end` + expired heartbeat = session terminated.** A completed buffer cycle with no subsequent activity likely means the user left during buffering. This is debatable — if Product disagrees, we'd adjust the liveness check.
 
-Returns the count of currently active sessions for a given event.
+4. **Buffer time counts as active watch time.** The user is still engaged while buffering. Deducting buffer time would undercount engagement and is non-standard in video analytics.
 
-A session is considered **active** if:
-- No `end` event exists
-- No `buffer_end` event exists
-- Last `heartbeat` is within 45 seconds
+5. **In-memory storage is acceptable for v1.** The PRD says "keep it simple" and "if your language supports in-memory state, that's fine." Node.js is a long-running process, so Maps work. Data is lost on restart.
 
-**Response:**
+**Questions I would have asked:**
+- Should `buffer_end` without subsequent playback count as session termination?
+- Do we need per-user queries (e.g., "what is user X watching right now")?
+- What's the expected viewer scale? 10K concurrent? 100K? This affects whether in-memory is viable even short-term.
+- Should we support event replay from an external source, or is this a standalone ingest?
 
-```json
-{
-  "eventId": "event-2026-wrestling-finals",
-  "activeSessionCount": 3
-}
-```
+## Tools and Resources Used
 
-### GET /api/sessions/:sessionId
+- **Cursor IDE with Claude** — Used throughout development: scaffolding project structure, generating route validation logic, writing the materialized state engine, generating test cases, documenting code. Cursor rules (`.cursor/rules/*.mdc`) were configured upfront to keep the AI aligned with project conventions.
+- **Express 5** — HTTP framework. Chose Express for familiarity and evaluator readability. Express 5 has native promise support.
+- **TypeScript 6 (strict mode)** — Type safety. Strict mode catches null/undefined issues at compile time.
+- **Jest 30 + Supertest 7** — Testing. Supertest lets us test HTTP endpoints without starting a real server.
+- **ts-node** — Development: run TypeScript directly without a build step.
 
-Returns details for a specific session including current state, duration, active watch time, and all events.
+## Trade-offs
 
-**Session states:**
-- `active` - Actively watching
-- `paused` - User paused (last pause/resume event is a pause)
-- `inactive` - Session ended (has `end` event, or `buffer_end`/`pause` with expired heartbeat)
+### What I prioritized
 
-**Response:**
+- **Correctness of the state machine** — The session state derivation handles edge cases: expired heartbeats combined with pause/buffer states, duplicate events, orphan resumes. This is the core business logic.
+- **Query performance** — The materialized state + reverse index means both query endpoints are fast regardless of session count.
+- **Testability** — Express app separated from server startup (so Supertest works), `clearStore()` for test isolation, `Date.now()` mocking for time-dependent tests.
+- **Readability** — Thorough inline documentation explaining *why*, not just *what*. Every file has a header comment explaining its role in the architecture.
 
-```json
-{
-  "sessionId": "sess-001",
-  "eventId": "event-2026-wrestling-finals",
-  "userId": "user-100",
-  "currentState": "active",
-  "durationMs": 180000,
-  "activeWatchTimeMs": 160000,
-  "eventsReceived": 7,
-  "events": [...]
-}
-```
+### What I deliberately left out
 
-**Responses:**
-- `200` - Session found
-- `404` - Session not found
+- **Persistent storage** — All data lives in memory and is lost on restart. For production: Redis for session state (fast reads), Postgres for event history (durable, queryable), and a write-ahead log or message queue as a buffer.
+- **Authentication** — No auth on any endpoint. Production needs API keys or JWTs.
+- **Rate limiting** — No protection against abuse. Would add `express-rate-limit` in production, with stricter limits on the ingestion endpoint.
+- **Pagination** — Session details returns all events. Long sessions with thousands of heartbeats would need cursor-based pagination.
+- **Logging** — No structured logging. Production needs pino or winston with request correlation IDs.
+- **Duplicate detection** — No idempotency check. If the SDK retries a failed request, the event is stored twice. Would add a dedup check using a unique event ID.
 
-## Testing with Mock Data (Python Script)
+### What I'd do next for production
 
-The `scripts/load_mock_data.py` script sends realistic event sequences to the API covering various scenarios:
+1. **Message queue buffer** — Put Kafka or SQS between the API and the store. This decouples ingestion from processing and gives us backpressure during traffic spikes (the Operations concern about losing events).
+2. **Redis for session state** — Move the materialized state to Redis. This enables horizontal scaling (multiple API instances sharing state) and survives process restarts.
+3. **Postgres for event history** — Durable storage for the raw events. Enables historical analytics, replay, and audit trails.
+4. **Server-Sent Events for the dashboard** — Replace polling with SSE so the concurrent viewer count updates in real-time without repeated HTTP requests.
+5. **Horizontal scaling** — With Redis-backed state, we can run multiple API instances behind a load balancer. No sticky sessions needed since state is shared.
+
+## Mock Data Script
+
+The `scripts/load_mock_data.py` script sends realistic event sequences covering various scenarios:
 
 | Session | User | Scenario |
 |---------|------|----------|
 | sess-001 | user-100 | Full watch with a pause, then ends |
 | sess-002 | user-200 | Watch with buffering period, then ends |
-| sess-003 | user-300 | Multiple buffer periods + quality change, then ends |
-| sess-004 | user-400 | Currently active (recent heartbeats, no end) |
+| sess-003 | user-300 | Multiple buffers + quality change, then ends |
+| sess-004 | user-400 | Currently active (recent heartbeats) |
 | sess-005 | user-500 | Active but paused |
-| sess-006 | user-600 | Long-running: sends heartbeats every 30s for 15 minutes |
-| sess-007 | user-700 | Currently buffering (no buffer_end yet) |
+| sess-006 | user-600 | Long-running: 15 minutes of real-time heartbeats |
+| sess-007 | user-700 | Currently buffering |
 | sess-008 | user-800 | Buffer ended with expired heartbeat (inactive) |
-
-### Running the mock data script
 
 ```bash
 # Terminal 1: start the server
 npm run dev
 
-# Terminal 2: run the script (requires Python 3 + requests library)
+# Terminal 2: run the mock data script
 pip install requests
 python scripts/load_mock_data.py
 ```
-
-Session 6 sends heartbeats in real-time over 15 minutes, giving you a window to manually test the GET endpoints while data is flowing in.
-
-## Unit Tests
-
-Tests are written with Jest and Supertest, covering:
-
-**POST /api/player/event (6 tests):**
-- Valid event returns 201
-- Empty body returns 400
-- Missing required fields returns 400
-- Invalid eventType returns 400
-- Malformed payload returns 400
-- Non-object payload returns 400
-
-**GET /api/sessions/:sessionId (4 tests):**
-- Unknown session returns 404
-- Returns session details with correct state and duration
-- Returns `paused` state
-- Returns `inactive` state when end event exists
-
-## Active Watch Time Calculation
-
-Active watch time is calculated per session by:
-1. Taking the total duration from `start` to `end` (or last event if no end)
-2. Subtracting time spent in `pause` -> `resume` periods
-3. If still paused at the end, that remaining time is also subtracted
-
-Buffering time (`buffer_start` -> `buffer_end`) is **included** in active watch time since the user is still engaged and waiting for content to load.
-
-`getTotalActiveWatchTime(eventId)` sums active watch time across all sessions for an event.
-
----
-
-## Assumptions Made
-
-Since the PRD was intentionally broad, the following assumptions were made during implementation:
-
-1. **Events are keyed by `eventId` (the content being watched), not by session.** A single `eventId` (e.g., a wrestling finals broadcast) can have many sessions (viewers). This felt like the natural grouping for analytics like "how many active viewers does this event have?"
-
-2. **Heartbeat timeout of 45 seconds defines session liveness.** Heartbeats are sent every ~30 seconds, so 45 seconds gives a reasonable grace period before considering a session stale.
-
-3. **`buffer_end` signals session termination** (same as `end`) for the active session count. This was based on product conversation and the interpretation that a buffer completing without resumed playback indicates the user left.
-
-4. **Materialized session state for performance.** Session metadata (current state, pause duration, heartbeat timestamps) is updated incrementally on each incoming event, making queries O(1) lookups instead of O(n) event scans. The full event history is still stored for the session details endpoint.
-
-5. **Payload structure is fixed.** All events share the same payload shape (`eventId`, `position`, `quality`). In practice, different event types might have different payloads (e.g., `seek` might include `fromPosition`/`toPosition`).
-
-**Questions I would have asked the product team:**
-- Should `buffer_end` without a subsequent playback event count as session termination?
-- Do we need to support querying by `userId` (e.g., "what is user X watching right now")?
-
-## Tools and Resources Used
-
-- **Claude Code (AI assistant)** - Used throughout the entire development process: creating models and interfaces, helping and optimizing the store logic (active watch time calculation, session state derivation), writing API routes validation, generating unit tests, and creating the Python mock data script, beautifying README file.
-- **Express.js** - Web framework for the REST API
-- **TypeScript** - Type safety and developer experience
-- **Jest + Supertest** - Unit testing and HTTP assertion
-- **Python + requests** - Mock data loading script for manual/integration testing
-- **Node.js** - Runtime environment
-
-## Trade-offs Made
-
-### What I prioritized
-- **Correctness of session state logic** - The state derivation (active/paused/inactive) handles edge cases like expired heartbeats combined with pause or buffer states. This was the core business logic and worth getting right.
-- **Query performance** - Used a materialized session state pattern where metadata is updated on each incoming event. This makes state lookups, active session counts, and watch time calculations O(1) per session instead of scanning the full event history on every query.
-- **Input validation** - The POST endpoint validates all required fields, the eventType enum, and payload structure. Bad data shouldn't corrupt the store.
-- **Testability** - Extracted the Express app from the server startup so tests can import it directly. Added a `clearStore()` function for test isolation.
-- **Readable code** - Added JSDoc comments and inline documentation to make the codebase self-explanatory.
-
-### What I deliberately left out
-- **Persistent storage** - Used an in-memory `Map` instead of a database. This means all data is lost on server restart. For a production system, this would be the first thing to change, but it keeps the scope manageable and the focus on business logic.
-- **Authentication/authorization** - No auth on any endpoint. A production system would need API keys or JWT tokens at minimum.
-- **Rate limiting** - No protection against abuse. High-frequency event ingestion could exhaust memory.
-- **Pagination** - The session details endpoint returns all events in the response. For long sessions with thousands of heartbeats, this would need pagination.
-- **Logging/monitoring** - No structured logging, metrics, or health check endpoints.
-- **Concurrent event ordering** - Events are sorted by `eventTimestamp` at query time but there's no handling for out-of-order delivery or duplicate detection.
-
-### Where I cut scope and why
-- **No per-user endpoints** - The PRD focuses on event-level and session-level analytics. User-level queries ("what is user X watching?") could be added but weren't in scope.
-- **No WebSocket/SSE for real-time updates** - The active session count endpoint is polling-based. Real-time push would be better for a dashboard but adds complexity.
-- **Single-process only** - The in-memory store doesn't support horizontal scaling. Multiple server instances would each have their own isolated store. This is fine for a prototype but would need Redis or similar for production.
