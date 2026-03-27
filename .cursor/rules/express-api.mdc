@@ -1,0 +1,39 @@
+---
+description: Express.js API patterns for route handlers and middleware
+globs: ["src/routes*.ts", "src/app.ts"]
+---
+
+# Express API Conventions
+
+## Route Handler Patterns
+
+- Use `express.Router()` for route grouping — all routes mounted under `/api`
+- Extract validation into pure functions that return `string | null` (error or null)
+- Return appropriate HTTP status codes:
+  - `201` for successful resource creation (event ingestion)
+  - `200` for successful reads
+  - `400` for validation errors
+  - `404` for not found
+  - `500` for unexpected server errors
+- Always return JSON responses with consistent shapes:
+  - Success: `{ message, ...data }`
+  - Error: `{ error: "description" }`
+
+## Middleware
+
+- `express.json()` for body parsing — applied in app.ts
+- Keep middleware minimal — no auth, no rate limiting for v1
+- Separate app creation (app.ts) from server start (index.ts) for testability
+
+## Validation
+
+- Validate ALL required fields exist before processing
+- Validate eventType against the EventType enum values
+- Validate payload is an object with required fields (eventId, position, quality)
+- NEVER trust `req.body` — always validate before passing to store
+
+## Request/Response Types
+
+- Use `Request<Params>` generic for typed route params
+- Use explicit `Request` and `Response` type annotations on handlers
+- IMPORTANT: Express 5 route handlers should NOT be async unless awaiting something

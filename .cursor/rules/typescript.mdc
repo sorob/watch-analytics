@@ -1,0 +1,42 @@
+---
+description: TypeScript conventions for Watch Session Tracker
+globs: ["**/*.ts"]
+---
+
+# TypeScript Conventions
+
+## Type Safety
+
+- ALWAYS declare types for function parameters and return values
+- NEVER use `any` — use `unknown` with type narrowing when type is uncertain
+- Use `Record<string, T>` over `{ [key: string]: T }` for dictionary types
+- Use `readonly` for arrays and properties that should not be mutated
+- Prefer interfaces for public API shapes, type aliases for unions/intersections
+
+## Naming
+
+- `camelCase` for variables, functions, parameters
+- `PascalCase` for interfaces, types, enums, classes
+- `UPPER_SNAKE_CASE` for constants (e.g., `HEARTBEAT_TIMEOUT_MS`)
+- Use descriptive names with auxiliary verbs: `isActive`, `hasEnd`, `canResume`
+- Start functions with verbs: `getSessionDetails`, `saveEvent`, `validateWatchEvent`
+
+## Patterns
+
+- Use `enum` for fixed sets like EventType — they serialize as strings naturally
+- Use `interface` for data shapes (WatchEvent, SessionState, SessionDetails)
+- Avoid classes for this project — prefer plain objects and functions
+- Use nullish coalescing (`??`) and optional chaining (`?.`)
+- Destructure parameters when accessing multiple properties
+
+## Imports
+
+- Use ESM-style imports: `import { X } from "./module"`
+- Use `import type { X }` for type-only imports
+- Group imports: external packages first, then local modules, then types
+
+## Error Handling
+
+- Validate inputs at the boundary (routes.ts), trust data inside the store
+- Return error messages as strings from validation functions (not throw)
+- Use early returns for guard clauses

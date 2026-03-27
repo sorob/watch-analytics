@@ -1,0 +1,47 @@
+---
+description: Jest and Supertest testing conventions
+globs: ["tests/**/*.ts"]
+---
+
+# Testing Conventions
+
+## Framework
+
+- Jest 30 with ts-jest preset for TypeScript support
+- Supertest for HTTP endpoint testing against the Express app
+- Import `app` from `../src/app` (not index.ts) to avoid starting the server
+
+## Test Structure
+
+- Use `describe` blocks per endpoint or per module function
+- Use `it` (not `test`) for individual test cases
+- Call `clearStore()` in `beforeEach` for test isolation
+- Name tests descriptively: "should return 404 for unknown session"
+
+## Test Data
+
+- Define a `validEvent` fixture at the top of the file for reuse
+- Use spread syntax to create variations: `{ ...validEvent, eventType: "pause" }`
+- Use realistic timestamps with predictable offsets for duration calculations
+- IMPORTANT: For heartbeat timeout tests, use fixed timestamps — don't rely on Date.now()
+
+## What to Test (Priority Order)
+
+1. Input validation — reject bad data before it corrupts the store
+2. Session state transitions — the core state machine (active/paused/inactive)
+3. Active session count — the primary product use case
+4. Active watch time calculation — business metric correctness
+5. Edge cases — no start event, duplicate events, out-of-order events
+
+## What NOT to Test
+
+- Express middleware wiring (integration test territory)
+- TypeScript type safety (the compiler handles this)
+- Exact error message wording (too brittle)
+
+## Assertions
+
+- Use `expect(res.status).toBe(N)` for status codes
+- Use `expect(res.body.field).toBe(value)` for response fields
+- Use `toContain` or `toMatch` for partial string matching on errors
+- NEVER assert on implementation details — test observable behavior only

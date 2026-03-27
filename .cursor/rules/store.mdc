@@ -1,0 +1,47 @@
+---
+description: In-memory store patterns and session state management
+globs: ["src/store*.ts"]
+---
+
+# Store Conventions
+
+## Data Structures
+
+- `eventStore`: `Map<string, WatchEvent[]>` — events grouped by content eventId
+- `sessionStateStore`: `Map<string, SessionState>` — materialized metadata per session
+
+## Materialized State Pattern
+
+Every incoming event updates `SessionState` incrementally via `updateSessionState()`.
+This acts as an event reducer — each event type updates specific fields:
+
+- `start` → set startTime
+- `heartbeat` → update lastHeartbeat
+- `pause` → record pausedSince timestamp
+- `resume` → calculate pause duration, clear pausedSince
+- `end` → close any open pause, set hasEnd flag
+- `buffer_end` → set hasBufferEnd flag
+
+Queries read from materialized state (O(1)) instead of scanning event history (O(n)).
+
+## Session Liveness Rules
+
+A session is **active** if ALL of these are true:
+- No `end` event received (`hasEnd === false`)
+- No terminal `buffer_end` (`hasBufferEnd === false`)
+- Last heartbeat within 45 seconds of now
+
+## Active Watch Time
+
+`totalDuration - pausedTime` where:
+- totalDuration = lastEventTime - startTime
+- pausedTime = sum of all pause→resume periods + any unclosed pause
+
+Buffer time (buffer_start→buffer_end) IS counted as active — user is still engaged.
+
+## IMPORTANT
+
+- ALWAYS call `updateSessionState()` inside `saveEvent()` — never skip it
+- NEVER expose the internal Maps directly — use accessor functions
+- The `clearStore()` function exists solely for test isolation
+- `getActiveSessionCount()` uses `Date.now()` — be aware of this in tests

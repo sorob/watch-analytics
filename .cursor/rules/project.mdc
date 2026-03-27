@@ -1,0 +1,61 @@
+---
+description: Watch Session Tracker — global project context, architecture, and commands
+alwaysApply: true
+---
+
+# Watch Session Tracker — Project Rules
+
+## Tech Stack
+
+- Runtime: Node.js (LTS)
+- Language: TypeScript 6 with strict mode
+- Framework: Express 5
+- Testing: Jest 30 + Supertest 7
+- Build: tsc → dist/
+
+## Commands
+
+- `npm run dev` — start dev server with ts-node (port 3000)
+- `npm start` — build + run production server
+- `npm test` — run all Jest tests
+- `npm run build` — compile TypeScript to dist/
+
+## Architecture
+
+```
+src/
+  index.ts              # Server entry point — only starts listening
+  app.ts                # Express app setup, middleware, route mounting
+  routes.ts             # All REST endpoints with request validation
+  store.ts              # In-memory event store + materialized session state
+  models/
+    WatchEvent.ts       # WatchEvent interface, EventType enum, WatchEventPayload
+    SessionDetails.ts   # SessionDetails response interface
+    SessionState.ts     # SessionState materialized metadata interface
+tests/
+  routes.test.ts        # API endpoint tests with Supertest
+scripts/
+  load_mock_data.py     # Python integration test script
+```
+
+## API Endpoints
+
+- `POST /api/player/event` — ingest a watch event (201 or 400)
+- `GET /api/events/:eventId/active-sessions` — active session count for an event
+- `GET /api/sessions/:sessionId` — session details with state, duration, events
+
+## Key Design Decisions
+
+- Events stored in-memory using `Map<string, WatchEvent[]>` keyed by eventId
+- Session state materialized in `Map<string, SessionState>` updated on each event
+- Active session = no `end` event, no terminal `buffer_end`, heartbeat within 45s
+- Active watch time = total duration minus pause periods (buffer time IS active)
+
+## IMPORTANT Rules
+
+- NEVER add a database or external dependency beyond what's in package.json
+- NEVER over-engineer — this is a v1 prototype, not production software
+- ALWAYS run `npm test` after changes to verify nothing broke
+- ALWAYS keep application code under 500 total lines
+- NEVER add comments that narrate what the code does — only explain non-obvious intent
+- Prefer functional patterns over classes for this project
