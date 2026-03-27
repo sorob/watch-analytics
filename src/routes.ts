@@ -1,10 +1,12 @@
 /**
  * API route definitions and request validation.
  *
- * Three endpoints:
- *   POST /api/player/event          — ingest a watch event from the player SDK
- *   GET  /api/events/:eventId/active-sessions — concurrent viewer count for an event
- *   GET  /api/sessions/:sessionId   — full session details (state, duration, events)
+ * Endpoints:
+ *   POST /api/player/event           — ingest a single watch event
+ *   POST /api/player/events          — ingest a batch of watch events
+ *   GET  /api/events/:eventId/active-sessions — concurrent viewer count
+ *   GET  /api/sessions/:sessionId    — full session details
+ *   GET  /api/stats                  — service-level metrics
  *
  * Validation is done at this boundary layer so the store can trust its inputs.
  * We intentionally avoid a validation library (zod/joi) to keep dependencies minimal
@@ -14,7 +16,7 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { EventType } from "./models/WatchEvent";
 import type { WatchEvent } from "./models/WatchEvent";
-import { saveEvent, getActiveSessionCount, getSessionDetails } from "./store";
+import { saveEvent, getActiveSessionCount, getSessionDetails, getStats } from "./store";
 
 // Every field the player SDK is expected to send on each event
 const REQUIRED_FIELDS: (keyof WatchEvent)[] = [
@@ -130,6 +132,61 @@ router.get("/sessions/:sessionId", (req: Request<{ sessionId: string }>, res: Re
     return;
   }
   res.json(details);
+});
+
+/**
+ * POST /api/player/events (plural)
+ *
+ * Batch ingestion endpoint. Accepts an array of watch events in a single request.
+ * Reduces HTTP overhead during traffic spikes — instead of 1000 individual POSTs,
+ * the SDK (or a batching proxy) can send one request with 1000 events.
+ *
+ * Each event is validated individually. If any fail validation, the entire batch
+ * is rejected (atomic — all or nothing) to avoid partial ingestion ambiguity.
+ *
+ * Returns 201 with the count of accepted events, or 400 with the first validation error.
+ */
+router.post("/player/events", (req: Request, res: Response) => {
+  const body = req.body;
+
+  if (!Array.isArray(body)) {
+    res.status(400).json({ error: "Request body must be a JSON array of events" });
+    return;
+  }
+
+  if (body.length === 0) {
+    res.status(400).json({ error: "Events array must not be empty" });
+    return;
+  }
+
+  // Validate all events before storing any (atomic batch)
+  for (let i = 0; i < body.length; i++) {
+    const error = validateWatchEvent(body[i]);
+    if (error) {
+      res.status(400).json({ error: `Event at index ${i}: ${error}` });
+      return;
+    }
+  }
+
+  // All valid — store them
+  for (const event of body as WatchEvent[]) {
+    saveEvent(event);
+  }
+
+  res.status(201).json({ message: "Events received", count: body.length });
+});
+
+/**
+ * GET /api/stats
+ *
+ * Service-level metrics for observability. Returns counts of total events,
+ * unique sessions, and unique content events being tracked.
+ *
+ * Useful for operations to verify the service is ingesting data and for
+ * debugging ("are events actually arriving?").
+ */
+router.get("/stats", (_req: Request, res: Response) => {
+  res.json(getStats());
 });
 
 export default router;

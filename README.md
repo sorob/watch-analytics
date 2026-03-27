@@ -14,7 +14,7 @@ npm install --legacy-peer-deps
 # Start the development server (port 3000)
 npm run dev
 
-# Run tests (40 tests)
+# Run tests (47 tests)
 npm test
 
 # Build and run production
@@ -71,6 +71,29 @@ curl http://localhost:3000/api/sessions/abc-123
 
 **Session states:** `active` (watching), `paused` (user paused), `inactive` (ended or timed out)
 
+### `POST /api/player/events` — Batch ingest (plural)
+
+Accepts an array of watch events in a single request. Reduces HTTP overhead during traffic spikes. Validation is atomic — if any event in the batch is invalid, the entire batch is rejected.
+
+```bash
+curl -X POST http://localhost:3000/api/player/events \
+  -H "Content-Type: application/json" \
+  -d '[
+    { "sessionId": "s1", "userId": "u1", "eventType": "start", "eventId": "evt-1", "eventTimestamp": "2026-02-10T19:32:15.000Z", "receivedAt": "2026-02-10T19:32:15.300Z", "payload": { "eventId": "evt-1", "position": 0, "quality": "1080p" } },
+    { "sessionId": "s1", "userId": "u1", "eventType": "heartbeat", "eventId": "evt-1", "eventTimestamp": "2026-02-10T19:32:45.000Z", "receivedAt": "2026-02-10T19:32:45.300Z", "payload": { "eventId": "evt-1", "position": 30, "quality": "1080p" } }
+  ]'
+# → { "message": "Events received", "count": 2 }
+```
+
+### `GET /api/stats` — Service metrics
+
+Returns a snapshot of what the service is tracking — total events, sessions, and content events. Useful for operations to verify data is flowing.
+
+```bash
+curl http://localhost:3000/api/stats
+# → { "totalEvents": 1523, "totalSessions": 42, "totalContentEvents": 3, "uptime": 3600 }
+```
+
 ### `GET /health` — Health check
 
 Returns service status and uptime. Used by load balancers and uptime monitors.
@@ -93,7 +116,7 @@ src/
     SessionDetails.ts   # Session details response shape
     SessionState.ts     # Materialized session state interface
 tests/
-  routes.test.ts        # API endpoint tests (18 tests)
+  routes.test.ts        # API endpoint tests (25 tests)
   store.test.ts         # Store and business logic tests (22 tests)
 scripts/
   load_mock_data.py     # Python script for manual integration testing
@@ -118,9 +141,9 @@ This approach means writes are slightly more expensive (update state on every ev
 
 ## Testing Strategy
 
-40 tests across two files, organized by what they protect:
+47 tests across two files, organized by what they protect:
 
-**Route tests (18):** HTTP-layer validation. "Does the API reject bad data and return the right status codes?" This is the first line of defense against corrupted state.
+**Route tests (25):** HTTP-layer validation and endpoint behavior. "Does the API reject bad data? Do the query endpoints return correct results? Does batch ingestion work atomically?" This is the first line of defense against corrupted state.
 
 **Store tests (22):** Business logic correctness. "Does the state machine transition correctly? Is the active count accurate? Is watch time calculated right?" These test the core value of the service.
 

@@ -264,3 +264,107 @@ describe("GET /api/events/:eventId/active-sessions", () => {
     expect(res.body.activeSessionCount).toBe(1);
   });
 });
+
+// ─── Batch Event Ingestion ──────────────────────────────────────────────────
+
+describe("POST /api/player/events (batch)", () => {
+  it("should accept a valid batch and return 201 with count", async () => {
+    const batch = [
+      validEvent,
+      {
+        ...validEvent,
+        sessionId: "sess-002",
+        userId: "user-200",
+        eventType: "start",
+      },
+    ];
+
+    const res = await request(app).post("/api/player/events").send(batch);
+    expect(res.status).toBe(201);
+    expect(res.body.count).toBe(2);
+    expect(res.body.message).toBe("Events received");
+  });
+
+  it("should return 400 when body is not an array", async () => {
+    const res = await request(app).post("/api/player/events").send(validEvent);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/must be a JSON array/);
+  });
+
+  it("should return 400 for an empty array", async () => {
+    const res = await request(app).post("/api/player/events").send([]);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/must not be empty/);
+  });
+
+  it("should reject the entire batch if any event is invalid (atomic)", async () => {
+    const batch = [
+      validEvent,
+      { ...validEvent, eventType: "invalid_type" }, // bad event at index 1
+    ];
+
+    const res = await request(app).post("/api/player/events").send(batch);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/Event at index 1/);
+
+    // Verify the valid event at index 0 was NOT stored (atomic rejection)
+    const sessionRes = await request(app).get("/api/sessions/sess-001");
+    expect(sessionRes.status).toBe(404);
+  });
+
+  it("should make batch events immediately queryable", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(new Date("2026-02-10T19:32:50.000Z").getTime());
+
+    const batch = [
+      validEvent,
+      {
+        ...validEvent,
+        eventType: "heartbeat",
+        eventTimestamp: "2026-02-10T19:32:45.000Z",
+        receivedAt: "2026-02-10T19:32:45.300Z",
+        payload: { ...validEvent.payload, position: 30 },
+      },
+    ];
+
+    await request(app).post("/api/player/events").send(batch);
+
+    const res = await request(app).get("/api/sessions/sess-001");
+    expect(res.status).toBe(200);
+    expect(res.body.eventsReceived).toBe(2);
+    expect(res.body.currentState).toBe("active");
+  });
+});
+
+// ─── Stats Endpoint ─────────────────────────────────────────────────────────
+
+describe("GET /api/stats", () => {
+  it("should return zeroes when the store is empty", async () => {
+    const res = await request(app).get("/api/stats");
+    expect(res.status).toBe(200);
+    expect(res.body.totalEvents).toBe(0);
+    expect(res.body.totalSessions).toBe(0);
+    expect(res.body.totalContentEvents).toBe(0);
+    expect(typeof res.body.uptime).toBe("number");
+  });
+
+  it("should reflect ingested events accurately", async () => {
+    // Two sessions for the same content event, 3 events total
+    await request(app).post("/api/player/event").send(validEvent);
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      eventType: "heartbeat",
+      eventTimestamp: "2026-02-10T19:32:45.000Z",
+      receivedAt: "2026-02-10T19:32:45.300Z",
+    });
+    await request(app).post("/api/player/event").send({
+      ...validEvent,
+      sessionId: "sess-002",
+      userId: "user-200",
+    });
+
+    const res = await request(app).get("/api/stats");
+    expect(res.body.totalEvents).toBe(3);
+    expect(res.body.totalSessions).toBe(2);
+    expect(res.body.totalContentEvents).toBe(1);
+  });
+});

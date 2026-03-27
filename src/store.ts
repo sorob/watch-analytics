@@ -296,3 +296,28 @@ export function getSessionDetails(sessionId: string): SessionDetails | null {
     events: sessionEvents,
   };
 }
+
+/**
+ * Service-level metrics for the stats endpoint.
+ *
+ * Provides a quick snapshot of what the service is tracking — useful for
+ * operations to verify data is flowing and for debugging.
+ */
+export function getStats(): {
+  totalEvents: number;
+  totalSessions: number;
+  totalContentEvents: number;
+  uptime: number;
+} {
+  let totalEvents = 0;
+  for (const events of eventStore.values()) {
+    totalEvents += events.length;
+  }
+
+  return {
+    totalEvents,
+    totalSessions: sessionStateStore.size,
+    totalContentEvents: eventSessionIndex.size,
+    uptime: process.uptime(),
+  };
+}
