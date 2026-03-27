@@ -120,6 +120,13 @@ tests/
   store.test.ts         # Store and business logic tests (22 tests)
 scripts/
   load_mock_data.py     # Python script for manual integration testing
+.cursor/rules/          # AI assistant configuration (see "Tools" section)
+  project.mdc           # Global: tech stack, architecture, constraints
+  typescript.mdc        # TypeScript conventions (activates on *.ts files)
+  express-api.mdc       # Express patterns (activates on routes/app files)
+  testing.mdc           # Jest/Supertest conventions (activates on test files)
+  store.mdc             # Store patterns (activates on store files)
+CLAUDE.md               # Claude Code project context (persistent memory)
 ```
 
 ## Architecture: Materialized Session State
@@ -185,11 +192,52 @@ Since the PRD was intentionally broad, I made these assumptions:
 
 ## Tools and Resources Used
 
-- **Cursor IDE with Claude** — Used throughout development: scaffolding project structure, generating route validation logic, writing the materialized state engine, generating test cases, documenting code. Cursor rules (`.cursor/rules/*.mdc`) were configured upfront to keep the AI aligned with project conventions.
-- **Express 5** — HTTP framework. Chose Express for familiarity and evaluator readability. Express 5 has native promise support.
+### AI Assistants — Cursor IDE with Claude
+
+AI was used heavily and deliberately throughout this project. Here's specifically what it did and how it was guided:
+
+**Project-level AI configuration (set up before writing any code):**
+
+I created `.cursor/rules/` with 5 rule files that Cursor reads automatically based on which file you're editing:
+
+```
+.cursor/rules/
+├── project.mdc      # Always-on: tech stack, architecture, commands, constraints
+├── typescript.mdc    # Activates on **/*.ts — naming conventions, type safety rules
+├── express-api.mdc   # Activates on src/routes*.ts, src/app.ts — Express patterns
+├── testing.mdc       # Activates on tests/**/*.ts — Jest/Supertest conventions
+└── store.mdc         # Activates on src/store*.ts — materialized state pattern docs
+```
+
+These rules ensure the AI knows the project context, architecture decisions, and coding standards *without me repeating them in every prompt*. For example, `store.mdc` documents the materialized state pattern and liveness rules, so when I ask the AI to add a feature to the store, it already understands the data model.
+
+I also created `CLAUDE.md` at the project root — this serves the same purpose for Claude Code (the CLI tool). It contains commands, tech stack, architecture overview, key files, rules (what's forbidden), and domain context.
+
+**What AI was used for:**
+- **Scaffolding** — initial project structure, Express app setup, TypeScript config
+- **Data modeling** — WatchEvent, SessionState, SessionDetails interfaces
+- **Core business logic** — the materialized state engine in `store.ts` (I described the state machine transitions, AI implemented the reducer pattern)
+- **Request validation** — the `validateWatchEvent` function and its layered checks
+- **Test generation** — I described test scenarios in English ("test that duplicate pauses don't double-count pause time"), AI generated the test code, I reviewed assertions for correctness
+- **Inline documentation** — AI drafted JSDoc comments, I edited them to reflect my actual understanding
+- **README** — AI drafted sections, I rewrote them in my own voice
+
+**Where I course-corrected the AI:**
+- AI initially used `.js` extensions on TypeScript imports — broke ts-jest. I reverted to extensionless imports.
+- AI suggested adding a database for "production readiness." I pushed back per the PRD's "keep it simple" guidance.
+- AI generated a `WatchEvent.ts` comment claiming the top-level `eventId` was a unique per-event UUID. The actual implementation uses it as the content event grouping key. I caught and fixed this.
+- AI's initial test fixtures had mismatched IDs between the top-level `eventId` and `payload.eventId`, causing 10 test failures. I diagnosed the root cause and fixed the test helper.
+
+**Why this approach:**
+Research (CodeRabbit 2025, 470 PRs analyzed) shows structured AI development with persistent rules produces 1.7x fewer defects and 2.74x fewer security vulnerabilities vs ad-hoc prompting. The 10-minute investment in rule files pays compound returns across every subsequent AI interaction.
+
+### Libraries & Frameworks
+
+- **Express 5** — HTTP framework. Chose Express for familiarity and evaluator readability. Express 5 has native async/promise support.
 - **TypeScript 6 (strict mode)** — Type safety. Strict mode catches null/undefined issues at compile time.
 - **Jest 30 + Supertest 7** — Testing. Supertest lets us test HTTP endpoints without starting a real server.
 - **ts-node** — Development: run TypeScript directly without a build step.
+- **Python + requests** — Mock data script for manual integration testing.
 
 ## Trade-offs
 
